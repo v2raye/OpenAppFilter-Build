@@ -23,8 +23,8 @@ tar -xf "$SDK_FILE" --strip-components=1 -C sdk
 git clone --depth 1 --branch "$SOURCE_TAG" https://github.com/destan19/OpenAppFilter.git source
 test "$(git -C source rev-parse HEAD)" = "$SOURCE_COMMIT"
 cd sdk
-python3 -c 'import json,sys;open("feeds.conf.default","w").write(json.load(open(sys.argv[1]))["feeds"])' "$PLAN"
-./scripts/feeds update packages luci
+python3 "$ROOT_DIR/configure-feeds.py" "$PWD" "$PLAN"
+./scripts/feeds update base packages luci
 ./scripts/feeds install libuci-lua libsqlite3 libcurl luci-compat luci-lib-jsonc
 python3 "$ROOT_DIR/prepare.py" "$PWD" "$BUILD_ROOT/source" "$BUILD_ROOT/excluded-sdk-recipes"
 cat >> .config <<'CONFIG'
