@@ -1,24 +1,35 @@
 # OpenAppFilter Build
 
-使用 GitHub Actions 将 OpenAppFilter **7.0.2** 编译为适配下列系统的 APK：
+长期使用 GitHub Actions 监控 **ImmortalWrt 最新正式版** 和 **OpenAppFilter 最新正式版**，为 **x86/64** 自动构建匹配的 APK。
 
-- ImmortalWrt 25.12.2，r38135-0c4cd0f9920a
-- x86/64，GCC 14.3.0，musl
-- Linux 6.12.103
-- 内核 ABI：`0413601b1c3f0490e17f340fe09229ea`
+## 自动行为
 
-官方 SDK、源码提交和 feeds 提交均已锁定。构建会检查内核包依赖、模块 vermagic 和架构；任何不匹配均使构建失败，不输出“已验证”安装包。不修改 vermagic，不强制安装，不刷写固件。
+- 每 6 小时检查一次；也可在 Actions 中手动运行。
+- 从 ImmortalWrt 官方下载站选取最高正式版本，忽略 SNAPSHOT、RC 和测试版本。
+- OAF 使用官方 GitHub 最新正式发布版，锁定此次检查得到的源码提交。
+- SDK 与 feeds 随固件版本自动选择，校验 SDK 和构建元数据 SHA-256。
+- 固件版本、OAF 源码提交或 SDK 哈希任一改变，且该组合尚未成功发布时才构建。
+- 已有完整成功 Release 则直接结束，不安装编译依赖、不重新编译。
+- 失败不会标记为完成，下次定时检查重试。
+- 架构、vermagic 或内核 ABI 不匹配则失败，不修改 ABI、不强制安装。
+- 成功包发布到仓库 **Releases**，没有短期 artifact 保留限制。失败诊断单独保留 7 天。
 
-## 运行
+北京时间 02:17、08:17、14:17、20:17 检查；实际执行可能受 GitHub 排队影响。首次运行构建当前最新组合，作为基线。
 
-在仓库 **Actions → Build OpenAppFilter for ImmortalWrt 25.12.2 → Run workflow** 手动触发，或向 main 推送工作流/脚本。完成后下载该次运行的 `OpenAppFilter-7.0.2-ImmortalWrt-25.12.2-x86_64` artifact。失败时下载 `build-diagnostics` 检查日志。
+## 安装范围
 
-仓库不需要保存路由器密码、SSH 密钥、VPN 密钥、订阅、Cloudflare 凭据或用户购买的特征库。工作流仅下载官方公开源码与构建资源。
+仅编译插件，不编译固件、不自动升级路由器。每个 Release 标明对应固件和内核。为最新固件编译的包不能直接用于旧内核。
 
-## 安装前
+升级前备份规则和上传的特征库。7.x 使用新的配置和特征库布局，不能直接用 6.x 配置覆盖。构建通过仍需路由器实测。
 
-构建成功不等同于路由器实测通过。先备份现有规则和上传的特征库。7.x 使用新的配置、规则和特征库布局，旧版 6.x 配置不能直接覆盖新版配置。应先核查迁移与包冲突，再安装和测试；本仓库没有自动部署功能。
+仓库无需路由器密码、SSH/VPN 密钥、订阅、Cloudflare 凭据或购买的特征库。发布使用当前任务自动提供的 GitHub Token。
 
-源码：https://github.com/destan19/OpenAppFilter/tree/v7.0.2
+## 文件
 
-SDK：https://downloads.immortalwrt.org/releases/25.12.2/targets/x86/64/
+- `.github/workflows/build.yml`：定时检查和构建。
+- `check.py`：发现版本、校验元数据、判断已有成功包。
+- `build.sh`：使用对应 SDK 编译并校验。
+- `prepare.py`：排除 SDK 中旧 OAF 配方，保留原内核配置与 ABI。
+- `publish.py`：先上传草稿 Release，全部成功后再正式发布。
+
+上游：[OpenAppFilter](https://github.com/destan19/OpenAppFilter) · [ImmortalWrt](https://downloads.immortalwrt.org/releases/)

@@ -1,0 +1,121 @@
+"""Discover stable upstream releases; skip combinations already published."""
+import argparse
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DOWNLOADS = "https://downloads.immortalwrt.org/releases/"
+API = "https://api.github.com"
+
+
+def request(url, *, authenticated=False, method="GET", data=None, content_type=None):
+    headers = {"User-Agent": "OpenAppFilter-Build", "Accept": "application/vnd.github+json"}
+    if authenticated:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname not in ("api.github.com", "uploads.github.com"):
+            raise ValueError("Refusing to send credentials outside GitHub API")
+        if token := os.environ.get("GH_TOKEN"):
+            headers["Authorization"] = f"Bearer {token}"
+    if content_type:
+        headers["Content-Type"] = content_type
+    with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=90) as response:
+        return response.read()
+
+
+def github(path):
+    return json.loads(request(API + path, authenticated=True))
+
+
+def complete_release(release):
+    if release.get("draft"):
+        return False
+    names = {asset["name"] for asset in release.get("assets", [])}
+    return {"BUILD-INFO.txt", "SHA256SUMS", "build-plan.json"} <= names and all(
+        any(name.startswith(prefix) and name.endswith(".apk") for name in names)
+        for prefix in ("appfilter-", "kmod-oaf-", "luci-app-oaf-")
+    )
+
+
+def discover():
+    listing = request(DOWNLOADS).decode()
+    versions = set(re.findall(r'href=[\"\'](?:\./)?(\d+\.\d+\.\d+)/[\"\']', listing))
+    if not versions:
+        raise RuntimeError("No official stable ImmortalWrt release found")
+    firmware = max(versions, key=lambda value: tuple(map(int, value.split("."))))
+    base = f"{DOWNLOADS}{firmware}/targets/x86/64"
+    sums = {}
+    for line in request(f"{base}/sha256sums").decode().splitlines():
+        if match := re.fullmatch(r"([a-fA-F0-9]{64})\s+\*?(\S+)", line.strip()):
+            sums[match[2]] = match[1].lower()
+    sdk_names = [name for name in sums if re.fullmatch(
+        rf"immortalwrt-sdk-{re.escape(firmware)}-x86-64_.*musl\.Linux-x86_64\.tar\.(?:zst|xz)", name)]
+    if len(sdk_names) != 1:
+        raise RuntimeError(f"Expected exactly one SDK for {firmware}; got {sdk_names}")
+    sdk = sdk_names[0]
+    metadata = {}
+    for name in ("feeds.buildinfo", "version.buildinfo", f"immortalwrt-{firmware}-x86-64.manifest"):
+        data = request(f"{base}/{name}")
+        if name not in sums or hashlib.sha256(data).hexdigest() != sums[name]:
+            raise RuntimeError(f"Official metadata checksum mismatch: {name}")
+        metadata[name] = data.decode()
+    manifest = metadata[f"immortalwrt-{firmware}-x86-64.manifest"]
+    match = re.search(r"^kernel - (\d+\.\d+\.\d+)~([a-f0-9]{32})-r(\d+)\s*$", manifest, re.M)
+    if not match:
+        raise RuntimeError("Cannot determine exact kernel ABI from official manifest")
+    kernel, abi, revision = match.groups()
+    release = github("/repos/destan19/OpenAppFilter/releases/latest")
+    if release.get("prerelease") or release.get("draft"):
+        raise RuntimeError("OAF latest endpoint returned a non-stable release")
+    tag = release["tag_name"]
+    if not re.fullmatch(r"v?\d+\.\d+(?:\.\d+)?", tag):
+        raise RuntimeError(f"Unsupported OAF version tag: {tag}")
+    commit = github("/repos/destan19/OpenAppFilter/commits/" + urllib.parse.quote(tag, safe=""))["sha"]
+    if not re.fullmatch(r"[a-f0-9]{40}", commit):
+        raise RuntimeError("Invalid source commit")
+    fingerprint = hashlib.sha256(f"{firmware}|{commit}|{sums[sdk]}".encode()).hexdigest()[:12]
+    return {
+        "firmware": firmware, "firmware_revision": metadata["version.buildinfo"].strip(),
+        "target": "x86/64", "architecture": "x86_64",
+        "kernel": kernel, "kernel_abi": abi, "kernel_package": f"{kernel}~{abi}-r{revision}",
+        "sdk_url": f"{base}/{sdk}", "sdk_name": sdk, "sdk_sha256": sums[sdk],
+        "feeds": metadata["feeds.buildinfo"], "oaf_tag": tag, "oaf_commit": commit,
+        "release_tag": f"immortalwrt-{firmware}-oaf-{tag.removeprefix('v')}-x86_64-{fingerprint}",
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--plan-only", action="store_true")
+    args = parser.parse_args()
+    plan = discover()
+    needs_build = True
+    if not args.plan_only:
+        repository = os.environ["GITHUB_REPOSITORY"]
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
+            raise RuntimeError("Invalid repository")
+        try:
+            needs_build = not complete_release(github(f"/repos/{repository}/releases/tags/{plan['release_tag']}"))
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise
+    Path("build-plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with open(output, "a", encoding="utf-8") as file:
+            file.write(f"needs_build={str(needs_build).lower()}\n")
+    status = "New combination: build required" if needs_build else "Already published: no build needed"
+    print(f"ImmortalWrt {plan['firmware']} / OAF {plan['oaf_tag']} / kernel {plan['kernel']}")
+    print(status)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as file:
+            file.write(f"## Release check\n\n{html.escape(status)}\n\n")
+            file.write(f"- ImmortalWrt: {plan['firmware']}\n- OAF: {plan['oaf_tag']}\n- Kernel: `{plan['kernel_package']}`\n")
+
+
+if __name__ == "__main__":
+    main()
