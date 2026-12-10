@@ -2,9 +2,8 @@
 import json
 import os
 from pathlib import Path
-import urllib.error
 import urllib.parse
-from check import API, complete_release, github, request
+from check import API, complete_release, find_release, github, needs_build_for_release, request
 
 
 def mutate(url, payload, method="POST"):
@@ -16,16 +15,14 @@ def main():
     plan = json.loads(Path("build-plan.json").read_text())
     repository = os.environ["GITHUB_REPOSITORY"]
     base = f"{API}/repos/{repository}/releases"
-    try:
-        release = github(f"/repos/{repository}/releases/tags/{plan['release_tag']}")
-        if complete_release(release):
-            print("Already published.")
-            return
-        if not release.get("draft"):
-            raise RuntimeError("Existing published release incomplete; refusing to overwrite it")
-    except urllib.error.HTTPError as error:
-        if error.code != 404:
-            raise
+    release = find_release(repository, plan["release_tag"])
+    if not needs_build_for_release(release):
+        print("Already published.")
+        return
+    files = sorted(path for path in Path("artifacts").iterdir() if path.is_file())
+    if not complete_release({"draft": False, "assets": [{"name": path.name} for path in files]}):
+        raise RuntimeError("Validated packages missing")
+    if release is None:
         body = (f"ImmortalWrt **{plan['firmware']}** / OpenAppFilter **{plan['oaf_tag']}** / x86_64\n\n"
                 f"Kernel dependency: `{plan['kernel_package']}`\n\n"
                 "Packages are for this exact firmware and kernel ABI. They are not installed automatically. "
@@ -34,9 +31,6 @@ def main():
         release = mutate(base, {"tag_name": plan["release_tag"], "target_commitish": os.environ["GITHUB_SHA"],
                                "name": f"ImmortalWrt {plan['firmware']} - OAF {plan['oaf_tag']} - x86_64",
                                "body": body, "draft": True, "prerelease": False})
-    files = sorted(path for path in Path("artifacts").iterdir() if path.is_file())
-    if not files or not any(path.name.startswith("kmod-oaf-") for path in files):
-        raise RuntimeError("Validated packages missing")
     existing = {asset["name"]: asset for asset in release.get("assets", [])}
     for path in files:
         if asset := existing.get(path.name):

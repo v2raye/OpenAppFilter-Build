@@ -53,9 +53,27 @@ modinfo -F vermagic "${MODULES[0]}" | tee "$ROOT_DIR/diagnostics/module-vermagic
 grep -Eq "^${EXPECTED_KERNEL//./\\.} " "$ROOT_DIR/diagnostics/module-vermagic.txt"
 mkdir -p "$ROOT_DIR/artifacts"
 find bin -type f \( -name 'kmod-oaf*.apk' -o -name 'appfilter-*.apk' -o -name 'luci-app-oaf*.apk' -o -name 'luci-i18n-oaf-zh-cn*.apk' \) -exec cp {} "$ROOT_DIR/artifacts/" \;
-test "$(find "$ROOT_DIR/artifacts" -name '*.apk' | wc -l)" -ge 3
+for prefix in appfilter kmod-oaf luci-app-oaf luci-i18n-oaf-zh-cn; do
+    mapfile -t PACKAGES < <(find "$ROOT_DIR/artifacts" -type f -name "$prefix-*.apk")
+    test "${#PACKAGES[@]}" -eq 1
+done
 cp "$PLAN" "$ROOT_DIR/artifacts/build-plan.json"
-test ! -f key-build.pub || cp key-build.pub "$ROOT_DIR/artifacts/"
+# Individual package compile targets do not guarantee APK signing keys exist.
+# Keep the private key in the SDK; publish only the corresponding PEM public key.
+OPENSSL="$PWD/staging_dir/host/bin/openssl"
+if [[ ! -s private-key.pem ]]; then
+    "$OPENSSL" ecparam -name prime256v1 -genkey -noout -out private-key.pem
+fi
+"$OPENSSL" ec -in private-key.pem -pubout -out public-key.pem
+"$OPENSSL" pkey -pubin -in public-key.pem -noout
+cp public-key.pem "$ROOT_DIR/artifacts/"
+KEYS_DIR="$(mktemp -d "$BUILD_ROOT/apk-keys.XXXXXX")"
+cp public-key.pem "$KEYS_DIR/"
+for package in "$ROOT_DIR/artifacts/"*.apk; do
+    "$APK_TOOL" adbsign --sign "$PWD/private-key.pem" "$package"
+    "$APK_TOOL" verify --keys-dir "$KEYS_DIR" "$package"
+done
+rm -rf "$KEYS_DIR"
 cp "$ROOT_DIR/diagnostics/kmod-oaf.metadata.txt" "$ROOT_DIR/diagnostics/module-vermagic.txt" "$ROOT_DIR/artifacts/"
 python3 - "$PLAN" "$ROOT_DIR/artifacts/BUILD-INFO.txt" <<'PY'
 import json,sys
@@ -67,5 +85,5 @@ with open(sys.argv[2],"w") as f:
     f.write("Back up settings and feature libraries; migrate 6.x settings before installing 7.x.\n")
 PY
 cd "$ROOT_DIR/artifacts"
-sha256sum -- *.apk > SHA256SUMS
+sha256sum -- *.apk public-key.pem > SHA256SUMS
 echo 'Build and ABI checks passed.'

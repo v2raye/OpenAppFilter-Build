@@ -13,7 +13,8 @@ def configure(sdk, plan):
     if len(base) != 1 or "^" not in base[0].split()[-1]:
         raise RuntimeError("Expected exactly one commit-pinned SDK base feed")
     extras = json.loads(Path(plan).read_text())["feeds"]
-    if any("base" in line.split()[:-1] for line in extras.splitlines()):
+    if any("base" in line.split()[:-1] for line in extras.splitlines()
+           if line.strip() and not line.lstrip().startswith("#")):
         raise RuntimeError("Additional release feeds must not replace SDK base")
     path.with_name("feeds.conf.sdk-original").write_text(original)
     path.write_text(base[0] + "\n" + extras.rstrip() + "\n")

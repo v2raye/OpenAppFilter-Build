@@ -2,10 +2,12 @@
 import argparse
 import hashlib
 import html
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,21 +26,60 @@ def request(url, *, authenticated=False, method="GET", data=None, content_type=N
             headers["Authorization"] = f"Bearer {token}"
     if content_type:
         headers["Content-Type"] = content_type
-    with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=90) as response:
-        return response.read()
+    # Retry reads only: repeating release creation or uploads can create duplicates.
+    retries = 3 if method == "GET" else 0
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(
+                    url, data=data, headers=headers, method=method), timeout=90) as response:
+                return response.read()
+        except urllib.error.HTTPError as error:
+            if attempt == retries or not (error.code == 429 or 500 <= error.code < 600):
+                raise
+            error.close()
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException):
+            if attempt == retries:
+                raise
+        time.sleep(2 ** attempt)
 
 
 def github(path):
     return json.loads(request(API + path, authenticated=True))
 
 
+def find_release(repository, tag):
+    """List releases with authentication so draft releases are visible too."""
+    matches = []
+    page = 1
+    while True:
+        releases = github(f"/repos/{repository}/releases?per_page=100&page={page}")
+        matches.extend(release for release in releases if release["tag_name"] == tag)
+        if len(releases) < 100:
+            break
+        page += 1
+    published = [release for release in matches if not release.get("draft")]
+    if published:
+        return published[0]
+    if len(matches) > 1:
+        raise RuntimeError(f"Multiple draft releases for {tag}; remove duplicates before retrying")
+    return matches[0] if matches else None
+
+
+def needs_build_for_release(release):
+    if release is None or release.get("draft"):
+        return True
+    if not complete_release(release):
+        raise RuntimeError("Existing published release incomplete; refusing to overwrite it")
+    return False
+
+
 def complete_release(release):
     if release.get("draft"):
         return False
     names = {asset["name"] for asset in release.get("assets", [])}
-    return {"BUILD-INFO.txt", "SHA256SUMS", "build-plan.json"} <= names and all(
+    return {"BUILD-INFO.txt", "SHA256SUMS", "build-plan.json", "public-key.pem"} <= names and all(
         any(name.startswith(prefix) and name.endswith(".apk") for name in names)
-        for prefix in ("appfilter-", "kmod-oaf-", "luci-app-oaf-")
+        for prefix in ("appfilter-", "kmod-oaf-", "luci-app-oaf-", "luci-i18n-oaf-zh-cn-")
     )
 
 
@@ -99,11 +140,8 @@ def main():
         repository = os.environ["GITHUB_REPOSITORY"]
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
             raise RuntimeError("Invalid repository")
-        try:
-            needs_build = not complete_release(github(f"/repos/{repository}/releases/tags/{plan['release_tag']}"))
-        except urllib.error.HTTPError as error:
-            if error.code != 404:
-                raise
+        release = find_release(repository, plan["release_tag"])
+        needs_build = needs_build_for_release(release)
     Path("build-plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     if output := os.environ.get("GITHUB_OUTPUT"):
         with open(output, "a", encoding="utf-8") as file:
