@@ -4,6 +4,14 @@ on:
   schedule:
     - cron: '0 21 * * *'
   workflow_dispatch:
+    inputs:
+      oaf_source:
+        description: 'OpenAppFilter source (release: latest stable release, master: latest master commit)'
+        type: choice
+        default: release
+        options:
+          - release
+          - master
 
 permissions:
   contents: write
@@ -25,6 +33,7 @@ jobs:
         id: versions
         env:
           GH_TOKEN: ${{ github.token }}
+          OAF_SOURCE: ${{ inputs.oaf_source || 'release' }}
         run: python3 check.py
       - name: Install build dependencies
         if: steps.versions.outputs.needs_build == 'true'

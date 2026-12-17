@@ -1,5 +1,6 @@
 """Discover stable upstream releases; skip combinations already published."""
 import argparse
+import base64
 import hashlib
 import html
 import http.client
@@ -83,7 +84,47 @@ def complete_release(release):
     )
 
 
-def discover():
+def discover_oaf(oaf_source="release"):
+    if oaf_source == "release":
+        release = github("/repos/destan19/OpenAppFilter/releases/latest")
+        if release.get("prerelease") or release.get("draft"):
+            raise RuntimeError("OAF latest endpoint returned a non-stable release")
+        tag = release["tag_name"]
+        if not re.fullmatch(r"v?\d+\.\d+(?:\.\d+)?", tag):
+            raise RuntimeError(f"Unsupported OAF version tag: {tag}")
+        commit = github("/repos/destan19/OpenAppFilter/commits/" + urllib.parse.quote(tag, safe=""))["sha"]
+        if not re.fullmatch(r"[a-f0-9]{40}", commit):
+            raise RuntimeError("Invalid source commit")
+        return {
+            "oaf_source": "release",
+            "oaf_tag": tag,
+            "oaf_version": tag.removeprefix("v"),
+            "oaf_commit": commit,
+            "prerelease": False,
+        }
+    if oaf_source == "master":
+        commit = github("/repos/destan19/OpenAppFilter/commits/master")["sha"]
+        if not re.fullmatch(r"[a-f0-9]{40}", commit):
+            raise RuntimeError("Invalid source commit")
+        version_file = github(f"/repos/destan19/OpenAppFilter/contents/open-app-filter/files/oaf_version?ref={commit}")
+        if version_file.get("encoding") != "base64":
+            raise RuntimeError("Unexpected encoding for OAF version file")
+        version = base64.b64decode(version_file["content"]).decode("utf-8").strip()
+        if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version):
+            raise RuntimeError(f"Unsupported OAF version in master: {version}")
+        return {
+            "oaf_source": "master",
+            "oaf_tag": f"v{version}-master-{commit[:7]}",
+            "oaf_version": f"{version}-master-{commit[:7]}",
+            "oaf_commit": commit,
+            "prerelease": True,
+        }
+    raise RuntimeError(f"Unsupported OAF source: {oaf_source}")
+
+
+def discover(oaf_source="release"):
+    if oaf_source not in ("release", "master"):
+        raise RuntimeError(f"Unsupported OAF source: {oaf_source}")
     listing = request(DOWNLOADS).decode()
     versions = set(re.findall(r'href=[\"\'](?:\./)?(\d+\.\d+\.\d+)/[\"\']', listing))
     if not versions:
@@ -110,31 +151,27 @@ def discover():
     if not match:
         raise RuntimeError("Cannot determine exact kernel ABI from official manifest")
     kernel, abi, revision = match.groups()
-    release = github("/repos/destan19/OpenAppFilter/releases/latest")
-    if release.get("prerelease") or release.get("draft"):
-        raise RuntimeError("OAF latest endpoint returned a non-stable release")
-    tag = release["tag_name"]
-    if not re.fullmatch(r"v?\d+\.\d+(?:\.\d+)?", tag):
-        raise RuntimeError(f"Unsupported OAF version tag: {tag}")
-    commit = github("/repos/destan19/OpenAppFilter/commits/" + urllib.parse.quote(tag, safe=""))["sha"]
-    if not re.fullmatch(r"[a-f0-9]{40}", commit):
-        raise RuntimeError("Invalid source commit")
-    fingerprint = hashlib.sha256(f"{firmware}|{commit}|{sums[sdk]}".encode()).hexdigest()[:12]
+    oaf = discover_oaf(oaf_source)
+    fingerprint = hashlib.sha256(f"{firmware}|{oaf['oaf_commit']}|{sums[sdk]}".encode()).hexdigest()[:12]
     return {
         "firmware": firmware, "firmware_revision": metadata["version.buildinfo"].strip(),
         "target": "x86/64", "architecture": "x86_64",
         "kernel": kernel, "kernel_abi": abi, "kernel_package": f"{kernel}~{abi}-r{revision}",
         "sdk_url": f"{base}/{sdk}", "sdk_name": sdk, "sdk_sha256": sums[sdk],
-        "feeds": metadata["feeds.buildinfo"], "oaf_tag": tag, "oaf_commit": commit,
-        "release_tag": f"immortalwrt-{firmware}-oaf-{tag.removeprefix('v')}-x86_64-{fingerprint}",
+        "feeds": metadata["feeds.buildinfo"],
+        "oaf_source": oaf["oaf_source"], "oaf_tag": oaf["oaf_tag"], "oaf_commit": oaf["oaf_commit"],
+        "prerelease": oaf["prerelease"],
+        "release_tag": f"immortalwrt-{firmware}-oaf-{oaf['oaf_version']}-x86_64-{fingerprint}",
     }
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument("--source", choices=("release", "master"),
+                        default=os.environ.get("OAF_SOURCE") or "release")
     args = parser.parse_args()
-    plan = discover()
+    plan = discover(args.source)
     needs_build = True
     if not args.plan_only:
         repository = os.environ["GITHUB_REPOSITORY"]
@@ -147,12 +184,16 @@ def main():
         with open(output, "a", encoding="utf-8") as file:
             file.write(f"needs_build={str(needs_build).lower()}\n")
     status = "New combination: build required" if needs_build else "Already published: no build needed"
-    print(f"ImmortalWrt {plan['firmware']} / OAF {plan['oaf_tag']} / kernel {plan['kernel']}")
+    print(f"ImmortalWrt {plan['firmware']} / OAF {plan['oaf_tag']} ({plan['oaf_source']}) / kernel {plan['kernel']}")
     print(status)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as file:
             file.write(f"## Release check\n\n{html.escape(status)}\n\n")
-            file.write(f"- ImmortalWrt: {plan['firmware']}\n- OAF: {plan['oaf_tag']}\n- Kernel: `{plan['kernel_package']}`\n")
+            file.write(
+                f"- ImmortalWrt: {plan['firmware']}\n"
+                f"- OAF: {plan['oaf_tag']} ({plan['oaf_source']})\n"
+                f"- Kernel: `{plan['kernel_package']}`\n"
+            )
 
 
 if __name__ == "__main__":

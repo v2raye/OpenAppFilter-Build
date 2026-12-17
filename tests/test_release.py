@@ -1,3 +1,4 @@
+import base64
 import importlib.util
 import io
 import json
@@ -75,7 +76,44 @@ class ReleaseTests(unittest.TestCase):
                     publish.main()
                     self.assertEqual(mutate.call_count, 1)
                     self.assertEqual(mutate.call_args.kwargs['method'], 'PATCH')
+                    self.assertEqual(mutate.call_args.args[1], {
+                        'draft': False, 'prerelease': False, 'make_latest': 'true'
+                    })
                     self.assertEqual(sum(c.kwargs['method'] == 'DELETE' for c in request.call_args_list), len(NAMES))
+            finally:
+                os.chdir(old)
+
+    def test_master_publishes_as_prerelease_without_make_latest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old = os.getcwd()
+            try:
+                os.chdir(directory)
+                plan = {
+                    'firmware': '25.12.2', 'oaf_tag': 'v7.0.3-master-282ea05',
+                    'oaf_source': 'master', 'oaf_commit': '2' * 40,
+                    'kernel_package': '6.12.103~abc-r1', 'sdk_sha256': 'a' * 64,
+                    'prerelease': True, 'release_tag': 'tag-master',
+                }
+                Path('build-plan.json').write_text(json.dumps(plan))
+                Path('artifacts').mkdir()
+                for name in NAMES:
+                    Path('artifacts', name).write_text('data')
+                draft = release(True, [])
+                with patch.dict(os.environ, GITHUB_REPOSITORY='owner/repo', GITHUB_SHA='f' * 40), \
+                        patch.object(publish, 'find_release', return_value=None), \
+                        patch.object(publish, 'request'), \
+                        patch.object(publish, 'github', return_value=release(True)), \
+                        patch.object(publish, 'mutate', side_effect=[draft, {'html_url': 'url'}]) as mutate:
+                    publish.main()
+                    self.assertEqual(mutate.call_count, 2)
+                    create_payload = mutate.call_args_list[0].args[1]
+                    patch_payload = mutate.call_args_list[1].args[1]
+                    self.assertTrue(create_payload['draft'])
+                    self.assertTrue(create_payload['prerelease'])
+                    self.assertIn('(master)', create_payload['body'])
+                    self.assertEqual(patch_payload, {
+                        'draft': False, 'prerelease': True, 'make_latest': 'false'
+                    })
             finally:
                 os.chdir(old)
 
@@ -126,6 +164,51 @@ class RequestTests(unittest.TestCase):
                     check.request('https://example.com', method=method)
                 self.assertEqual(open_url.call_count, 1)
                 sleep.assert_not_called()
+
+
+class OafSourceTests(unittest.TestCase):
+    def test_discover_oaf_release(self):
+        sha = '0' * 40
+        with patch.object(check, 'github', side_effect=[
+            {'tag_name': 'v7.0.2', 'prerelease': False, 'draft': False},
+            {'sha': sha},
+        ]) as api:
+            result = check.discover_oaf('release')
+        self.assertEqual(result, {
+            'oaf_source': 'release',
+            'oaf_tag': 'v7.0.2',
+            'oaf_version': '7.0.2',
+            'oaf_commit': sha,
+            'prerelease': False,
+        })
+        self.assertEqual(api.call_args_list[0].args[0], '/repos/destan19/OpenAppFilter/releases/latest')
+
+    def test_discover_oaf_master(self):
+        sha = '282ea051b1' + '0' * 30
+        encoded = base64.b64encode(b'7.0.3\n').decode('ascii')
+        with patch.object(check, 'github', side_effect=[
+            {'sha': sha},
+            {'encoding': 'base64', 'content': encoded},
+        ]) as api:
+            result = check.discover_oaf('master')
+        self.assertEqual(result, {
+            'oaf_source': 'master',
+            'oaf_tag': 'v7.0.3-master-282ea05',
+            'oaf_version': '7.0.3-master-282ea05',
+            'oaf_commit': sha,
+            'prerelease': True,
+        })
+        self.assertEqual(api.call_args_list[0].args[0], '/repos/destan19/OpenAppFilter/commits/master')
+        self.assertIn(f'ref={sha}', api.call_args_list[1].args[0])
+
+    def test_discover_oaf_rejects_invalid_source_and_version(self):
+        with self.assertRaisesRegex(RuntimeError, 'Unsupported OAF source'):
+            check.discover_oaf('dev')
+        sha = 'a' * 40
+        bad = base64.b64encode(b'not-a-version').decode('ascii')
+        with patch.object(check, 'github', side_effect=[{'sha': sha}, {'encoding': 'base64', 'content': bad}]):
+            with self.assertRaisesRegex(RuntimeError, 'Unsupported OAF version in master'):
+                check.discover_oaf('master')
 
 
 class FeedTests(unittest.TestCase):

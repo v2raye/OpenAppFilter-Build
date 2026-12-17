@@ -12,7 +12,6 @@ SDK_FILE="$(read_plan sdk_name)"
 SDK_URL="$(read_plan sdk_url)"
 SDK_SHA256="$(read_plan sdk_sha256)"
 SOURCE_COMMIT="$(read_plan oaf_commit)"
-SOURCE_TAG="$(read_plan oaf_tag)"
 EXPECTED_KERNEL="$(read_plan kernel)"
 EXPECTED_KERNEL_PACKAGE="$(read_plan kernel_package)"
 cd "$BUILD_ROOT"
@@ -20,7 +19,10 @@ curl --fail --location --retry 3 --connect-timeout 30 "$SDK_URL" -o "$SDK_FILE"
 printf '%s  %s\n' "$SDK_SHA256" "$SDK_FILE" | sha256sum --check -
 mkdir -p sdk
 tar -xf "$SDK_FILE" --strip-components=1 -C sdk
-git clone --depth 1 --branch "$SOURCE_TAG" https://github.com/destan19/OpenAppFilter.git source
+git init source
+git -C source remote add origin https://github.com/destan19/OpenAppFilter.git
+git -C source fetch --depth 1 origin "$SOURCE_COMMIT"
+git -C source checkout --detach FETCH_HEAD
 test "$(git -C source rev-parse HEAD)" = "$SOURCE_COMMIT"
 cd sdk
 python3 "$ROOT_DIR/configure-feeds.py" "$PWD" "$PLAN"
