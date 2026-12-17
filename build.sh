@@ -72,7 +72,7 @@ cp public-key.pem "$ROOT_DIR/artifacts/"
 KEYS_DIR="$(mktemp -d "$BUILD_ROOT/apk-keys.XXXXXX")"
 cp public-key.pem "$KEYS_DIR/"
 for package in "$ROOT_DIR/artifacts/"*.apk; do
-    "$APK_TOOL" adbsign --sign "$PWD/private-key.pem" "$package"
+    "$APK_TOOL" adbsign --allow-untrusted --reset-signatures --sign-key "$PWD/private-key.pem" "$package"
     "$APK_TOOL" verify --keys-dir "$KEYS_DIR" "$package"
 done
 rm -rf "$KEYS_DIR"
