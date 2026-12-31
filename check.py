@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from build_inputs import patch_files, recipe_sha256
 
 DOWNLOADS = "https://downloads.immortalwrt.org/releases/"
 API = "https://api.github.com"
@@ -78,7 +79,9 @@ def complete_release(release):
     if release.get("draft"):
         return False
     names = {asset["name"] for asset in release.get("assets", [])}
-    return {"BUILD-INFO.txt", "SHA256SUMS", "build-plan.json", "public-key.pem"} <= names and all(
+    required = {"BUILD-INFO.txt", "SHA256SUMS", "build-plan.json", "public-key.pem"}
+    required.update(path.name for path in patch_files())
+    return required <= names and all(
         any(name.startswith(prefix) and name.endswith(".apk") for name in names)
         for prefix in ("appfilter-", "kmod-oaf-", "luci-app-oaf-", "luci-i18n-oaf-zh-cn-")
     )
@@ -152,7 +155,9 @@ def discover(oaf_source="release"):
         raise RuntimeError("Cannot determine exact kernel ABI from official manifest")
     kernel, abi, revision = match.groups()
     oaf = discover_oaf(oaf_source)
-    fingerprint = hashlib.sha256(f"{firmware}|{oaf['oaf_commit']}|{sums[sdk]}".encode()).hexdigest()[:12]
+    recipe = recipe_sha256()
+    fingerprint = hashlib.sha256(
+        f"{firmware}|{oaf['oaf_commit']}|{sums[sdk]}|{recipe}".encode()).hexdigest()[:12]
     return {
         "firmware": firmware, "firmware_revision": metadata["version.buildinfo"].strip(),
         "target": "x86/64", "architecture": "x86_64",
@@ -161,6 +166,7 @@ def discover(oaf_source="release"):
         "feeds": metadata["feeds.buildinfo"],
         "oaf_source": oaf["oaf_source"], "oaf_tag": oaf["oaf_tag"], "oaf_commit": oaf["oaf_commit"],
         "prerelease": oaf["prerelease"],
+        "recipe_sha256": recipe,
         "release_tag": f"immortalwrt-{firmware}-oaf-{oaf['oaf_version']}-x86_64-{fingerprint}",
     }
 

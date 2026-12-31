@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 import shutil
+from build_inputs import apply_patches
 
 
 def prepare(sdk, source, saved):
@@ -39,6 +40,8 @@ def prepare(sdk, source, saved):
         if target.exists():
             raise RuntimeError(f"Package target still exists: {target}")
         shutil.copytree(source / source_name, target)
+    apply_patches(package)
+    print("Applied local client traffic accounting patches")
 
 
 if __name__ == "__main__":

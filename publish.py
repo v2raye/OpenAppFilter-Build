@@ -29,7 +29,10 @@ def main():
                 f"Kernel dependency: `{plan['kernel_package']}`\n\n"
                 "Packages are for this exact firmware and kernel ABI. They are not installed automatically. "
                 "Back up and migrate existing OAF settings and feature libraries before upgrading.\n\n"
-                f"OAF source: {plan['oaf_commit']} ({source_kind})\nSDK SHA-256: {plan['sdk_sha256']}")
+                f"OAF source: {plan['oaf_commit']} ({source_kind})\nSDK SHA-256: {plan['sdk_sha256']}\n"
+                f"Build recipe SHA-256: {plan.get('recipe_sha256', 'legacy')}\n\n"
+                "Includes local first-interval and IPv4 TCP REDIRECT accounting fixes; "
+                "see the attached source patch and repository documentation for scope and validation.")
         release = mutate(base, {"tag_name": plan["release_tag"], "target_commitish": os.environ["GITHUB_SHA"],
                                "name": f"ImmortalWrt {plan['firmware']} - OAF {plan['oaf_tag']} - x86_64",
                                "body": body, "draft": True, "prerelease": prerelease})

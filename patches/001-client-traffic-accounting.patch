@@ -1,0 +1,347 @@
+diff --git a/oaf/Makefile b/oaf/Makefile
+index 0f458ed..4c9e4e4 100644
+--- a/oaf/Makefile
++++ b/oaf/Makefile
+@@ -3,6 +3,8 @@ include $(TOPDIR)/rules.mk
+ include $(INCLUDE_DIR)/kernel.mk
+ 
+ PKG_NAME:=oaf
++# Local accounting fix: allow apk to upgrade the original r1 module.
++PKG_RELEASE:=2
+ include $(INCLUDE_DIR)/package.mk
+ 
+ PKG_AUTOLOAD:=oaf
+diff --git a/oaf/src/fwx_client.c b/oaf/src/fwx_client.c
+index d1abb91..c5b6749 100644
+--- a/oaf/src/fwx_client.c
++++ b/oaf/src/fwx_client.c
+@@ -5,6 +5,8 @@
+ 
+ #include <linux/init.h>
+ #include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/atomic.h>
+ #include <linux/version.h>
+ #include <net/tcp.h>
+ #include <linux/netfilter.h>
+@@ -27,6 +29,7 @@
+ #include <linux/string.h>
+ 
+ #include "fwx_client.h"
++#include "fwx_accounting_logic.h"
+ #include "fwx_client_fs.h"
+ #include "fwx_log.h"
+ #include "fwx_mac.h"
+@@ -37,6 +40,33 @@
+ 
+ DEFINE_RWLOCK(af_client_lock);
+ 
++/* Supplemental accounting for LAN TCP connections redirected/DNATed to a
++ * local socket.  Their INPUT/OUTPUT path never reaches the FORWARD counters.
++ * These hooks only count; disabling them does not alter forwarding/filtering.
++ */
++static bool redir_accounting = true;
++module_param(redir_accounting, bool, 0644);
++MODULE_PARM_DESC(redir_accounting,
++	"Count locally DNATed IPv4 TCP client traffic in INPUT/OUTPUT");
++
++static atomic64_t redir_up_bytes = ATOMIC64_INIT(0);
++static atomic64_t redir_down_bytes = ATOMIC64_INIT(0);
++
++static int af_get_redir_counter(char *buffer, const struct kernel_param *kp)
++{
++	return scnprintf(buffer, 32, "%llu\n",
++		(unsigned long long)atomic64_read((atomic64_t *)kp->arg));
++}
++
++static const struct kernel_param_ops af_redir_counter_ops = {
++	.get = af_get_redir_counter,
++};
++
++module_param_cb(redir_up_bytes, &af_redir_counter_ops, &redir_up_bytes, 0444);
++module_param_cb(redir_down_bytes, &af_redir_counter_ops, &redir_down_bytes, 0444);
++MODULE_PARM_DESC(redir_up_bytes, "Supplemental client upload bytes since module load");
++MODULE_PARM_DESC(redir_down_bytes, "Supplemental client download bytes since module load");
++
+ u32 total_client = 0;
+ struct list_head af_client_list_table[MAX_AF_CLIENT_HASH_SIZE];
+ 
+@@ -602,24 +632,29 @@ static inline int get_packet_dir(struct net_device *in)
+ 
+ void af_update_client_status(af_client_info_t *node)
+ {
+-	if (node->last_flow.down_bytes > 0){
+-		node->period_flow.down_bytes += (node->flow.down_bytes - node->last_flow.down_bytes);
+-	}
+-	if (node->last_flow.up_bytes > 0){
+-		node->period_flow.up_bytes += (node->flow.up_bytes - node->last_flow.up_bytes);
+-	}	
++	flow_stat_t flow_snapshot;
++	u64 up_delta, down_delta;
++
++	/* Use the same snapshots for reporting, rates and the next baseline.
++	 * In particular, do not discard the first interval of a new client.
++	 */
++	AF_CLIENT_LOCK_R();
++	flow_snapshot = node->flow;
++	AF_CLIENT_UNLOCK_R();
++	up_delta = fwx_accounting_delta(flow_snapshot.up_bytes, node->last_flow.up_bytes);
++	down_delta = fwx_accounting_delta(flow_snapshot.down_bytes, node->last_flow.down_bytes);
++	node->period_flow.up_bytes += up_delta;
++	node->period_flow.down_bytes += down_delta;
+ 	AF_LMT_DEBUG("period flow down:%llu up: %llu pkg up %d\n", node->period_flow.down_bytes, 
+ 		node->period_flow.up_bytes, node->rate.pkt_up_rate);
+ 
+-	node->rate.up_rate = (node->flow.up_bytes - node->last_flow.up_bytes) >> 1;
+-	node->rate.down_rate = (node->flow.down_bytes - node->last_flow.down_bytes) >> 1;
+-	node->rate.pkt_up_rate  = (node->flow.up_pkts - node->last_flow.up_pkts) >> 1;
+-	node->rate.pkt_down_rate  = (node->flow.down_pkts - node->last_flow.down_pkts) >> 1;
+-
+-	node->last_flow.up_bytes = node->flow.up_bytes;
+-	node->last_flow.down_bytes = node->flow.down_bytes;
+-	node->last_flow.up_pkts  = node->flow.up_pkts;
+-	node->last_flow.down_pkts = node->flow.down_pkts;
++	node->rate.up_rate = up_delta >> 1;
++	node->rate.down_rate = down_delta >> 1;
++	node->rate.pkt_up_rate = fwx_accounting_delta(flow_snapshot.up_pkts,
++					 node->last_flow.up_pkts) >> 1;
++	node->rate.pkt_down_rate = fwx_accounting_delta(flow_snapshot.down_pkts,
++					   node->last_flow.down_pkts) >> 1;
++	node->last_flow = flow_snapshot;
+ 
+ 	if (is_client_mac_filter_blocked(node)) {
+ 		node->active = 0;
+@@ -785,7 +820,7 @@ static u_int32_t af_client_hook2(unsigned int hook,
+ 	if (PKT_DIR_DOWN != pkt_dir)
+ 		return NF_ACCEPT;
+ 
+-	AF_CLIENT_LOCK_R();
++	AF_CLIENT_LOCK_W();
+ 	
+ 	if (skb->protocol == htons(ETH_P_IP)) {
+ 		iph = ip_hdr(skb);
+@@ -807,9 +842,101 @@ static u_int32_t af_client_hook2(unsigned int hook,
+ 		nfc->update_jiffies = jiffies;  
+ 	}
+ 
+-	AF_CLIENT_UNLOCK_R();
++	AF_CLIENT_UNLOCK_W();
++	return NF_ACCEPT;
++}
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 16, 0)
++static unsigned int af_client_redir_hook(void *priv, struct sk_buff *skb,
++					const struct nf_hook_state *state)
++{
++	struct fwx_redir_accounting_match match = { 0 };
++	const struct nf_conntrack_tuple *original;
++	const struct net_device *dev;
++	struct nf_conn *ct;
++	enum ip_conntrack_info ctinfo;
++	enum fwx_accounting_direction direction;
++	af_client_info_t *client;
++	unsigned char smac[ETH_ALEN];
++	const struct ethhdr *eth;
++	__be32 client_ip;
++
++	if (!skb || !state || !READ_ONCE(redir_accounting))
++		return NF_ACCEPT;
++	if (state->hook == NF_INET_LOCAL_IN) {
++		match.hook = FWX_ACCOUNTING_LOCAL_IN;
++		dev = state->in;
++	} else if (state->hook == NF_INET_LOCAL_OUT) {
++		match.hook = FWX_ACCOUNTING_LOCAL_OUT;
++		dev = state->out;
++	} else {
++		return NF_ACCEPT;
++	}
++	if (!dev || !g_lan_ifname[0])
++		return NF_ACCEPT;
++
++	ct = nf_ct_get(skb, &ctinfo);
++	if (!ct)
++		return NF_ACCEPT;
++	original = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
++	client_ip = original->src.u3.ip;
++	match.enabled = 1;
++	match.ipv4 = original->src.l3num == AF_INET;
++	match.tcp = original->dst.protonum == IPPROTO_TCP;
++	match.dst_nat = !!(READ_ONCE(ct->status) & IPS_DST_NAT);
++	match.on_lan = strcmp(dev->name, g_lan_ifname) == 0;
++	match.is_reply = CTINFO2DIR(ctinfo) == IP_CT_DIR_REPLY;
++	match.src_ip = ntohl(client_ip);
++	match.dst_ip = ntohl(original->dst.u3.ip);
++	match.lan_ip = ntohl(READ_ONCE(fwx_lan_ip));
++	match.lan_mask = ntohl(READ_ONCE(fwx_lan_mask));
++	direction = fwx_redir_accounting_direction(&match);
++	if (direction == FWX_ACCOUNTING_NONE)
++		return NF_ACCEPT;
++
++	if (direction == FWX_ACCOUNTING_UP) {
++		/* Only ingress packets have a trustworthy Ethernet source.  Check
++		 * bounds before accessing it, rather than guessing from skb->cb.
++		 */
++		if (!skb_mac_header_was_set(skb) ||
++		    skb_mac_header(skb) < skb->head ||
++		    skb_mac_header(skb) + ETH_HLEN > skb_tail_pointer(skb))
++			return NF_ACCEPT;
++		eth = eth_hdr(skb);
++		if (!is_valid_ether_addr(eth->h_source))
++			return NF_ACCEPT;
++		ether_addr_copy(smac, eth->h_source);
++
++		AF_CLIENT_LOCK_W();
++		client = find_af_client(smac);
++		if (!client)
++			client = nf_client_add(smac);
++		if (client) {
++			client->ip = client_ip;
++			client->flow.up_bytes += skb->len;
++			client->flow.up_pkts++;
++			client->update_jiffies = jiffies;
++			atomic64_add(skb->len, &redir_up_bytes);
++		}
++		AF_CLIENT_UNLOCK_W();
++	} else {
++		/* The socket reply belongs to the original LAN source.  The
++		 * packet's source is still the local proxy before reverse DNAT.
++		 * Never create a client from the router's own outgoing socket.
++		 */
++		AF_CLIENT_LOCK_W();
++		client = find_af_client_by_ip(client_ip);
++		if (client) {
++			client->flow.down_bytes += skb->len;
++			client->flow.down_pkts++;
++			client->update_jiffies = jiffies;
++			atomic64_add(skb->len, &redir_down_bytes);
++		}
++		AF_CLIENT_UNLOCK_W();
++	}
+ 	return NF_ACCEPT;
+ }
++#endif
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 16, 0)
+ static struct nf_hook_ops af_client_ops[] = {
+@@ -825,6 +952,18 @@ static struct nf_hook_ops af_client_ops[] = {
+ 		.hooknum = NF_INET_FORWARD,
+ 		.priority = NF_IP_PRI_LAST - 1,
+ 	},
++	{
++		.hook = af_client_redir_hook,
++		.pf = NFPROTO_IPV4,
++		.hooknum = NF_INET_LOCAL_IN,
++		.priority = NF_IP_PRI_LAST - 1,
++	},
++	{
++		.hook = af_client_redir_hook,
++		.pf = NFPROTO_IPV4,
++		.hooknum = NF_INET_LOCAL_OUT,
++		.priority = NF_IP_PRI_LAST - 1,
++	},
+ 
+ };
+ #else
+diff --git a/oaf/src/fwx_accounting_logic.h b/oaf/src/fwx_accounting_logic.h
+new file mode 100644
+index 0000000..f3f117d
+--- /dev/null
++++ b/oaf/src/fwx_accounting_logic.h
+@@ -0,0 +1,97 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef __FWX_ACCOUNTING_LOGIC_H__
++#define __FWX_ACCOUNTING_LOGIC_H__
++
++/* Kept independent of sk_buff/conntrack so the actual classification and
++ * interval arithmetic can be exercised without loading a kernel module.
++ * All IPv4 addresses and the netmask below are in host byte order.
++ */
++#ifdef __KERNEL__
++#include <linux/types.h>
++typedef u32 fwx_acct_u32;
++typedef u64 fwx_acct_u64;
++#else
++#include <stdint.h>
++typedef uint32_t fwx_acct_u32;
++typedef uint64_t fwx_acct_u64;
++#endif
++
++enum fwx_accounting_hook {
++	FWX_ACCOUNTING_OTHER = 0,
++	FWX_ACCOUNTING_LOCAL_IN = 1,
++	FWX_ACCOUNTING_LOCAL_OUT = 2,
++};
++
++enum fwx_accounting_direction {
++	FWX_ACCOUNTING_NONE = 0,
++	FWX_ACCOUNTING_UP = 1,
++	FWX_ACCOUNTING_DOWN = 2,
++};
++
++struct fwx_redir_accounting_match {
++	fwx_acct_u32 src_ip;
++	fwx_acct_u32 dst_ip;
++	fwx_acct_u32 lan_ip;
++	fwx_acct_u32 lan_mask;
++	int enabled;
++	int ipv4;
++	int tcp;
++	int dst_nat;
++	int on_lan;
++	int is_reply;
++	enum fwx_accounting_hook hook;
++};
++
++static inline int fwx_accounting_ipv4_unicast(fwx_acct_u32 ip)
++{
++	fwx_acct_u32 first = ip >> 24;
++
++	return first != 0 && first != 127 && first < 224;
++}
++
++static inline enum fwx_accounting_direction
++fwx_redir_accounting_direction(const struct fwx_redir_accounting_match *m)
++{
++	fwx_acct_u32 host_mask, network, host;
++
++	if (!m || !m->enabled || !m->ipv4 || !m->tcp ||
++	    !m->dst_nat || !m->on_lan || !m->lan_mask ||
++	    !fwx_accounting_ipv4_unicast(m->lan_ip) ||
++	    !fwx_accounting_ipv4_unicast(m->src_ip) ||
++	    !fwx_accounting_ipv4_unicast(m->dst_ip))
++		return FWX_ACCOUNTING_NONE;
++
++	host_mask = ~m->lan_mask;
++	/* A valid netmask has consecutive leading ones. */
++	if ((host_mask & (host_mask + 1)) != 0)
++		return FWX_ACCOUNTING_NONE;
++	network = m->lan_ip & m->lan_mask;
++	if ((m->src_ip & m->lan_mask) != network ||
++	    m->src_ip == m->lan_ip ||
++	    (m->dst_ip & m->lan_mask) == network)
++		return FWX_ACCOUNTING_NONE;
++
++	/* Do not invent clients for subnet network/broadcast addresses.  /31
++	 * point-to-point networks legitimately use both host values.
++	 */
++	host = m->src_ip & host_mask;
++	if (host_mask > 1 && (host == 0 || host == host_mask))
++		return FWX_ACCOUNTING_NONE;
++
++	if (m->hook == FWX_ACCOUNTING_LOCAL_IN && !m->is_reply)
++		return FWX_ACCOUNTING_UP;
++	if (m->hook == FWX_ACCOUNTING_LOCAL_OUT && m->is_reply)
++		return FWX_ACCOUNTING_DOWN;
++	return FWX_ACCOUNTING_NONE;
++}
++
++/* New clients start at zero, so their first burst must be reported too.
++ * If an existing counter is reset, count its new value instead of wrapping.
++ */
++static inline fwx_acct_u64 fwx_accounting_delta(fwx_acct_u64 current_value,
++					      fwx_acct_u64 previous)
++{
++	return current_value >= previous ? current_value - previous : current_value;
++}
++
++#endif

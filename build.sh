@@ -7,6 +7,7 @@ mkdir -p "$BUILD_ROOT" "$ROOT_DIR/diagnostics"
 exec > >(tee "$ROOT_DIR/diagnostics/build.log") 2>&1
 trap 'echo "Build failed at line $LINENO. No completed release will be published."' ERR
 PLAN="$ROOT_DIR/build-plan.json"
+python3 "$ROOT_DIR/build_inputs.py" "$PLAN"
 read_plan() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$PLAN" "$1"; }
 SDK_FILE="$(read_plan sdk_name)"
 SDK_URL="$(read_plan sdk_url)"
@@ -29,6 +30,7 @@ python3 "$ROOT_DIR/configure-feeds.py" "$PWD" "$PLAN"
 ./scripts/feeds update base packages luci
 ./scripts/feeds install libuci-lua libsqlite3 libcurl luci-compat luci-lib-jsonc
 python3 "$ROOT_DIR/prepare.py" "$PWD" "$BUILD_ROOT/source" "$BUILD_ROOT/excluded-sdk-recipes"
+sh "$ROOT_DIR/tests/accounting/run-tests.sh" "$PWD/package/oaf/src"
 cat >> .config <<'CONFIG'
 CONFIG_PACKAGE_kmod-oaf=m
 CONFIG_PACKAGE_appfilter=m
@@ -60,6 +62,7 @@ for prefix in appfilter kmod-oaf luci-app-oaf luci-i18n-oaf-zh-cn; do
     test "${#PACKAGES[@]}" -eq 1
 done
 cp "$PLAN" "$ROOT_DIR/artifacts/build-plan.json"
+cp "$ROOT_DIR/patches/"*.patch "$ROOT_DIR/artifacts/"
 # Individual package compile targets do not guarantee APK signing keys exist.
 # Keep the private key in the SDK; publish only the corresponding PEM public key.
 OPENSSL="$PWD/staging_dir/host/bin/openssl"
@@ -87,5 +90,5 @@ with open(sys.argv[2],"w") as f:
     f.write("Back up settings and feature libraries; migrate 6.x settings before installing 7.x.\n")
 PY
 cd "$ROOT_DIR/artifacts"
-sha256sum -- *.apk public-key.pem > SHA256SUMS
+sha256sum -- *.apk public-key.pem *.patch > SHA256SUMS
 echo 'Build and ABI checks passed.'

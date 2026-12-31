@@ -13,7 +13,8 @@ import check
 import publish
 
 NAMES = ['BUILD-INFO.txt', 'SHA256SUMS', 'build-plan.json', 'public-key.pem',
-         'appfilter-1.apk', 'kmod-oaf-1.apk', 'luci-app-oaf-1.apk', 'luci-i18n-oaf-zh-cn-1.apk']
+         'appfilter-1.apk', 'kmod-oaf-1.apk', 'luci-app-oaf-1.apk', 'luci-i18n-oaf-zh-cn-1.apk',
+         '001-client-traffic-accounting.patch']
 
 
 def release(draft=False, names=NAMES):
